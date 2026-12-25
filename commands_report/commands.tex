@@ -1,0 +1,319 @@
+\documentclass[a4paper,14pt]{extarticle}
+
+\usepackage{iftex}
+\ifPDFTeX
+    \usepackage[T2A]{fontenc}
+    \usepackage[utf8]{inputenc}
+\else
+    \usepackage{fontspec}
+    \setmainfont{cmunrm.otf}[
+        BoldFont=cmunbx.otf,
+        ItalicFont=cmunti.otf,
+        BoldItalicFont=cmunbi.otf
+    ]
+\fi
+
+\usepackage[russian]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage[left=30mm,right=15mm,top=20mm,bottom=20mm]{geometry}
+\usepackage{setspace}
+\usepackage{indentfirst}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+
+\onehalfspacing
+\setlength{\parindent}{1.25cm}
+\numberwithin{equation}{section}
+
+\begin{document}
+
+\section{Команды сборки и запуска на ПВС IBM Polus}
+\label{sec:polus-commands}
+
+Размеры расчетной сетки $M$ и $N$ задавались в исходном коде
+перед сборкой. Команды приведены в параметризованном виде.
+В них \texttt{SRC} обозначает исходный файл, \texttt{BIN} ---
+абсолютный путь к исполняемому файлу, $P$ --- число
+MPI-процессов, $T$ --- число потоков OpenMP на процесс,
+а $K$ --- число MPI-процессов на одном узле при гибридном
+запуске.
+
+\subsection*{Отправка заданий через LSF}
+
+Сборка и отправка задания выполнялись на управляющем узле.
+В каждой части отдельно приведены содержимое файла
+\texttt{.lsf} и команда \texttt{bsub}, которая читает этот
+файл. Перенаправление \texttt{<} передает команде
+\texttt{bsub} содержимое файла, указанного справа.
+Команды из сценария выполнялись на выделенном узле.
+
+\paragraph{Параметры сборки и запуска.}
+
+Переменные задавались на управляющем узле в оболочке,
+из которой выполнялись сборка и отправка задания.
+В следующем блоке угловые скобки отмечают места для
+подстановки значений выбранной конфигурации.
+
+\begin{verbatim}
+SRC='<source file>'
+BIN="$PWD/<executable name>"
+P='<number of MPI processes>'
+T='<OpenMP threads per process>'
+K='<MPI processes per node>'
+QUEUE='<LSF queue>'
+WALL='<hours:minutes>'
+JOB_NAME='<job name>'
+\end{verbatim}
+
+Переменная \texttt{PWD} содержит путь к текущему каталогу,
+поэтому \texttt{BIN} задает абсолютный путь к программе.
+При сборке MPI+CUDA имя файла \texttt{BIN} выбиралось
+по имени цели в \texttt{Makefile}.
+
+Параметр \texttt{P} задавался для MPI, MPI+OpenMP и
+MPI+CUDA. Параметр \texttt{T} использовался для OpenMP
+и MPI+OpenMP. Параметр \texttt{K} применялся в гибридной
+реализации. Перед вызовом \texttt{bsub} команда
+\texttt{export} передавала в окружение задания
+переменные, которые использует его сценарий.
+
+\begin{itemize}
+    \item Параметр \texttt{-q} задает очередь LSF.
+          Параметр \texttt{-W} ограничивает время работы
+          после запуска задания.
+    \item Параметр \texttt{-n} задает общее число CPU-слотов.
+          При \texttt{span[hosts=1]} все слоты выделяются
+          на одном узле. Параметр \texttt{span[ptile=...]}
+          задает число слотов на узел.
+    \item Число GPU в заявке задает параметр \texttt{-gpu}.
+          При запуске на одном узле каждому MPI-процессу
+          выделялась одна GPU.
+    \item Параметр \texttt{-J} задает имя задания.
+          Параметры \texttt{-o} и \texttt{-e} задают файлы
+          стандартного и диагностического вывода.
+          В именах файлов LSF подставляет номер задания
+          вместо \texttt{\%J}.
+\end{itemize}
+
+В начале каждого сценария создавался отдельный рабочий
+каталог. Переменная \texttt{LS\_SUBCWD} содержала путь
+к каталогу отправки задания. Номер задания из переменной
+\texttt{LSB\_JOBID} использовался в имени подпапки для CSV.
+Абсолютный путь \texttt{BIN} позволял запустить программу
+после перехода в эту подпапку. Для сравнения
+производительности из журнала бралось время итераций.
+
+\subsection{Последовательная программа и OpenMP}
+
+Для обеих версий использовался общий исходный файл.
+Последовательная программа собиралась без MPI и OpenMP.
+
+\begin{verbatim}
+xlC_r -O3 -qstrict -std=c++11 "$SRC" -o "$BIN"
+\end{verbatim}
+
+Для последовательного расчета запрашивался один CPU-слот.
+
+\paragraph{Файл \texttt{run-seq.lsf}.}
+
+\begin{verbatim}
+#!/bin/bash
+set -eu
+cd "$LS_SUBCWD"
+run_dir="run_$LSB_JOBID"
+mkdir "$run_dir"
+cd "$run_dir"
+exec "$BIN"
+\end{verbatim}
+
+\paragraph{Отправка задания.}
+
+\begin{verbatim}
+export BIN
+bsub -q "$QUEUE" -n 1 \
+    -W "$WALL" -J "$JOB_NAME" \
+    -o "$JOB_NAME.%J.out" -e "$JOB_NAME.%J.err" \
+    < run-seq.lsf
+\end{verbatim}
+
+В версии с таймерами детальное измерение времени
+включалось параметром \texttt{--profile}.
+Для этого последняя строка сценария имела следующий вид.
+
+\begin{verbatim}
+exec "$BIN" --profile
+\end{verbatim}
+
+Для сборки OpenMP-версии добавлялся флаг
+\texttt{-qsmp=omp}. В исходнике константе \texttt{THREADS}
+присваивалось значение $T$.
+
+\begin{verbatim}
+xlC_r -O3 -qstrict -std=c++11 -qsmp=omp \
+    "$SRC" -o "$BIN"
+\end{verbatim}
+
+Для OpenMP запрашивались $T$ слотов на одном узле.
+В сценарии отключалось динамическое изменение числа потоков.
+
+\paragraph{Файл \texttt{run-omp.lsf}.}
+
+\begin{verbatim}
+#!/bin/bash
+set -eu
+cd "$LS_SUBCWD"
+run_dir="run_$LSB_JOBID"
+mkdir "$run_dir"
+cd "$run_dir"
+export OMP_NUM_THREADS="$T"
+export OMP_DYNAMIC=FALSE
+exec "$BIN"
+\end{verbatim}
+
+\paragraph{Отправка задания.}
+
+\begin{verbatim}
+export BIN T
+bsub -q "$QUEUE" -n "$T" -R 'span[hosts=1]' \
+    -W "$WALL" -J "$JOB_NAME" \
+    -o "$JOB_NAME.%J.out" -e "$JOB_NAME.%J.err" \
+    < run-omp.lsf
+\end{verbatim}
+
+\subsection{MPI на CPU}
+
+Для сборки использовалось окружение IBM Spectrum MPI.
+
+\begin{verbatim}
+source /polusfs/setenv/setup.SMPI
+mpixlC -O3 -qstrict -std=c++11 "$SRC" -o "$BIN"
+\end{verbatim}
+
+Для $P$ MPI-процессов запрашивалось $P$ CPU-слотов.
+В приведенной заявке все процессы размещаются на одном узле.
+
+\paragraph{Файл \texttt{run-mpi.lsf}.}
+
+\begin{verbatim}
+#!/bin/bash
+source /polusfs/setenv/setup.SMPI || exit 1
+set -eu
+cd "$LS_SUBCWD"
+run_dir="run_$LSB_JOBID"
+mkdir "$run_dir"
+cd "$run_dir"
+exec mpiexec -n "$P" "$BIN"
+\end{verbatim}
+
+\paragraph{Отправка задания.}
+
+\begin{verbatim}
+export BIN P
+bsub -q "$QUEUE" -n "$P" -R 'span[hosts=1]' \
+    -W "$WALL" -J "$JOB_NAME" \
+    -o "$JOB_NAME.%J.out" -e "$JOB_NAME.%J.err" \
+    < run-mpi.lsf
+\end{verbatim}
+
+Для замера с привязкой процессов к физическим ядрам
+последняя строка сценария имела следующий вид.
+
+\begin{verbatim}
+exec mpiexec -n "$P" --map-by core --bind-to core \
+    --report-bindings "$BIN"
+\end{verbatim}
+
+\subsection{MPI+OpenMP}
+
+При сборке через обертку MPI включалась поддержка OpenMP.
+Число потоков на процесс задавалось константой \texttt{THREADS}.
+
+\begin{verbatim}
+source /polusfs/setenv/setup.SMPI
+mpicxx -O3 -std=c++11 -qsmp=omp "$SRC" -o "$BIN"
+\end{verbatim}
+
+В заявке запрашивалось $P\cdot T$ CPU-слотов. При размещении
+$K$ MPI-процессов на узле число слотов на узел составляло
+$K\cdot T$. В сценарии параметр \texttt{ppr} задавал размещение
+процессов, а \texttt{PE} задавал число ядер на процесс
+при привязке.
+
+\paragraph{Файл \texttt{run-hybrid.lsf}.}
+
+\begin{verbatim}
+#!/bin/bash
+source /polusfs/setenv/setup.SMPI || exit 1
+set -eu
+cd "$LS_SUBCWD"
+run_dir="run_$LSB_JOBID"
+mkdir "$run_dir"
+cd "$run_dir"
+export OMP_NUM_THREADS="$T"
+export OMP_DYNAMIC=FALSE
+exec mpiexec -n "$P" --map-by "ppr:$K:node:PE=$T" \
+    --bind-to core --report-bindings "$BIN"
+\end{verbatim}
+
+\paragraph{Отправка задания.}
+
+\begin{verbatim}
+export BIN P T K
+slots=$((P * T))
+slots_per_node=$((K * T))
+bsub -q "$QUEUE" -n "$slots" \
+    -R "span[ptile=$slots_per_node]" \
+    -W "$WALL" -J "$JOB_NAME" \
+    -o "$JOB_NAME.%J.out" -e "$JOB_NAME.%J.err" \
+    < run-hybrid.lsf
+\end{verbatim}
+
+\subsection{MPI+CUDA}
+
+Программа собиралась через \texttt{Makefile}.
+В рабочей конфигурации для Tesla P100 использовались
+\texttt{ARCH=sm\_60} и \texttt{HOST\_COMP=mpicc}.
+
+\begin{verbatim}
+source /polusfs/setenv/setup.SMPI
+make
+\end{verbatim}
+
+В заявке запрашивались $P$ CPU-слотов и $P$ GPU
+одного узла. Каждый из $P$ MPI-процессов использовал свою GPU.
+
+\paragraph{Файл \texttt{run-cuda.lsf}.}
+
+\begin{verbatim}
+#!/bin/bash
+source /polusfs/setenv/setup.SMPI || exit 1
+set -eu
+cd "$LS_SUBCWD"
+run_dir="run_$LSB_JOBID"
+mkdir "$run_dir"
+cd "$run_dir"
+exec mpiexec -n "$P" "$BIN"
+\end{verbatim}
+
+\paragraph{Отправка задания.}
+
+\begin{verbatim}
+export BIN P
+bsub -q "$QUEUE" -n "$P" -R 'span[hosts=1]' -gpu "num=$P" \
+    -W "$WALL" -J "$JOB_NAME" \
+    -o "$JOB_NAME.%J.out" -e "$JOB_NAME.%J.err" \
+    < run-cuda.lsf
+\end{verbatim}
+
+Для разбивки времени использовался профильный режим.
+В этом случае последняя строка сценария имела следующий вид.
+
+\begin{verbatim}
+exec mpiexec -n "$P" "$BIN" --profile
+\end{verbatim}
+
+
+
+\end{document}
